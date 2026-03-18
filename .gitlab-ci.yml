@@ -1,0 +1,91 @@
+variables:
+  MAVEN_OPTS: "-Dhttps.protocols=TLSv1.2 -Dmaven.repo.local=$CI_PROJECT_DIR/.m2/repository -Dorg.slf4j.simpleLogger.log.org.apache.maven.cli.transfer.Slf4jMavenTransferListener=WARN -Dorg.slf4j.simpleLogger.showDateTime=true -Djava.awt.headless=true"
+  MAVEN_CLI_OPTS: "--batch-mode"
+  POSTGRES_IMAGE: "postgres:14.5-alpine"
+  MIRROR: "mirror.gcr.io/library"
+  SELENIUM_HOST: "http://selenium:4444"
+
+  ALLURE_RESULTS_DIR: "target/allure-results"
+  ALLURE_REPORT_DIR: "target/allure-report"
+  ALLURE_URL: "https://allure.orng.atbplugin.tech"
+  ALLURE_PROJECT_ID: "default"
+  TEST_ALLURE_PROJECT_ID: "test-stand"
+  DEMO_ALLURE_PROJECT_ID: "demo-stand"
+
+  SPRING_PROFILES_ACTIVE: test
+
+cache:
+  paths:
+    - .m2/repository
+
+stages:
+  - build
+  - test
+  - report
+
+before_script:
+  - |
+    case $SPRING_PROFILES_ACTIVE in
+      test)
+        export ALLURE_PROJECT_ID="$TEST_ALLURE_PROJECT_ID"
+        ;;
+      demo)
+        export ALLURE_PROJECT_ID="$DEMO_ALLURE_PROJECT_ID"
+        ;;
+      *)
+        export ALLURE_PROJECT_ID="$TEST_ALLURE_PROJECT_ID"
+        echo "Unknown profile: $SPRING_PROFILES_ACTIVE, using test"
+        ;;
+    esac
+
+build-package:
+  stage: build
+  image: $MIRROR/maven:3.9.9-eclipse-temurin-21
+  services:
+    - name: $MIRROR/$POSTGRES_IMAGE
+      alias: postgres
+  script:
+    - mvn -f ./pom.xml $MAVEN_CLI_OPTS package -s ci_settings.xml -DskipTests
+
+build-test:
+  stage: test
+  allow_failure: true
+  image: $MIRROR/maven:3.9.9-eclipse-temurin-21
+  services:
+    - name: $MIRROR/$POSTGRES_IMAGE
+      alias: postgres
+    - name: selenium/standalone-chrome:latest
+      alias: selenium
+  variables:
+    SE_NODE_MAX_SESSIONS: '4'
+    SE_NODE_OVERRIDE_MAX_SESSIONS: 'true'
+  script:
+    - bash scripts/check_selenium_ready.sh
+    - mvn -f ./pom.xml $MAVEN_CLI_OPTS verify -s ci_settings.xml -Dselenium.remote.url=$SELENIUM_HOST/wd/hub
+  artifacts:
+    paths:
+      - orng*/target/allure-results/
+    expire_in: 30 min
+
+allure-report:
+  stage: report
+  image: frankescobar/allure-docker-service:latest
+  needs:
+    - job: build-test
+      artifacts: true
+  script:
+    - rm -rf $ALLURE_RESULTS_DIR
+    - mkdir -p $ALLURE_RESULTS_DIR
+    - find . -type d -name "allure-results" ! -path "*/$ALLURE_RESULTS_DIR/*" -exec sh -c 'cp -rv "$0"/* $1/ 2>/dev/null || true' {} $ALLURE_RESULTS_DIR \;
+
+    - bash scripts/send-allure-results.sh
+
+    - rm -rf $ALLURE_REPORT_DIR
+    - allure generate $ALLURE_RESULTS_DIR -o $ALLURE_REPORT_DIR --clean --single-file
+    - tar -czvf allure-report.tar.gz $ALLURE_REPORT_DIR/
+
+  artifacts:
+    paths:
+      - $ALLURE_REPORT_DIR/
+      - allure-report.tar.gz
+    expire_in: 30 days
